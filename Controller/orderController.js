@@ -3,133 +3,288 @@ const sendErrorResponse = require('../utils/sendErrorResponse.js');
 
 const crypto = require("crypto");
 const Razorpay = require("razorpay");
- 
+
 const razorpay = new Razorpay({
-    key_id: process.env.RAZORPAY_KEY_ID,
-    key_secret: process.env.RAZORPAY_KEY_SECRET,
+  key_id: process.env.RAZORPAY_KEY_ID,
+  key_secret: process.env.RAZORPAY_KEY_SECRET,
 });
- 
+
 
 exports.addOrder = async (req, res) => {
-  const { user_id, address, first_name, last_name, city, state, pincode, phonenumber, delivery_charges } = req.body;
+  const {
+    user_id,
+    is_new_address = false,
+    first_name,
+    last_name,
+    address,
+    city,
+    state,
+    pincode,
+    phonenumber,
+    delivery_charges
+  } = req.body || {};
 
-  if (!user_id || !address) {
-    return res.status(400).json({ error: 'User ID and address are required' });
+  if (!Number.isInteger(Number(user_id)) || Number(user_id) <= 0) {
+    return res.status(400).json({
+      statusCode: 400,
+      message: "Valid user ID is required"
+    });
   }
 
+  if (typeof is_new_address !== "boolean") {
+    return res.status(400).json({
+      statusCode: 400,
+      message: "is_new_address must be a boolean"
+    });
+  }
+
+  if (
+    !first_name?.trim() ||
+    !address?.trim() ||
+    !city?.trim() ||
+    !state?.trim() ||
+    !pincode?.trim() ||
+    !phonenumber?.trim()
+  ) {
+    return res.status(400).json({
+      statusCode: 400,
+      message: "First name, address, city, state, pincode and phone number are required"
+    });
+  }
+
+  const userId = Number(user_id);
+  const deliveryCharges = Number(delivery_charges ?? 0);
+
+  if (!Number.isFinite(deliveryCharges) || deliveryCharges < 0) {
+    return res.status(400).json({
+      statusCode: 400,
+      message: "Valid delivery charges are required"
+    });
+  }
+
+  let client;
+
   try {
-    // 1️⃣ Get all cart items
-    const cartItemsResult = await pool.query(
-      'SELECT * FROM public.tbl_cart WHERE user_id = $1',
-      [user_id]
+    client = await pool.connect();
+
+    await client.query("BEGIN");
+
+    if (is_new_address) {
+      await client.query(
+        `INSERT INTO public.tbl_user_addresses
+        (user_id, first_name, last_name, address, city, state, pincode, phone_number)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+        [
+          userId,
+          first_name.trim(),
+          last_name?.trim() || null,
+          address.trim(),
+          city.trim(),
+          state.trim(),
+          pincode.trim(),
+          phonenumber.trim()
+        ]
+      );
+    }
+
+    const cartItemsResult = await client.query(
+      `SELECT *
+       FROM public.tbl_cart
+       WHERE user_id = $1
+       FOR UPDATE`,
+      [userId]
     );
+
     const cartItems = cartItemsResult.rows;
 
     if (cartItems.length === 0) {
-      return res.status(400).json({ error: 'Cart is empty' });
+      await client.query("ROLLBACK");
+
+      return res.status(400).json({
+        statusCode: 400,
+        message: "Cart is empty"
+      });
     }
 
     let totalAmount = 0;
+    const orderItems = [];
 
-    // 2️⃣ Check stock for each gram entry and calculate total
-    for (let item of cartItems) {
-      // Get stock and price from tbl_grams
-      const gramsResult = await pool.query(
-        'SELECT stock, price FROM public.tbl_grams WHERE pricegrams_id = $1',
+    for (const item of cartItems) {
+      const gramsResult = await client.query(
+        `SELECT stock, price
+         FROM public.tbl_grams
+         WHERE pricegrams_id = $1
+         FOR UPDATE`,
         [item.pricegrams_id]
       );
 
       const gramsData = gramsResult.rows[0];
 
       if (!gramsData) {
-        return res.status(400).json({ error: `Grams entry with ID ${item.pricegrams_id} not found` });
-      }
+        await client.query("ROLLBACK");
 
-      const stockValue = parseInt(gramsData.stock || 0);
-      const priceValue = parseFloat(gramsData.price || 0);
-
-      if (stockValue < item.quantity) {
         return res.status(400).json({
-          error: `Insufficient stock for product ID ${item.product_id} (grams ID ${item.pricegrams_id})`
+          statusCode: 400,
+          message: `Grams entry with ID ${item.pricegrams_id} not found`
         });
       }
 
-      totalAmount += priceValue * item.quantity;
+      const stockValue = Number(gramsData.stock || 0);
+      const priceValue = Number(gramsData.price || 0);
+      const quantity = Number(item.quantity);
+
+      if (!Number.isInteger(quantity) || quantity <= 0) {
+        await client.query("ROLLBACK");
+
+        return res.status(400).json({
+          statusCode: 400,
+          message: "Invalid cart item quantity"
+        });
+      }
+
+      if (stockValue < quantity) {
+        await client.query("ROLLBACK");
+
+        return res.status(400).json({
+          statusCode: 400,
+          message: `Insufficient stock for product ID ${item.product_id} (grams ID ${item.pricegrams_id})`
+        });
+      }
+
+      if (!Number.isFinite(priceValue) || priceValue < 0) {
+        await client.query("ROLLBACK");
+
+        return res.status(400).json({
+          statusCode: 400,
+          message: "Invalid product price"
+        });
+      }
+
+      totalAmount += priceValue * quantity;
+
+      orderItems.push({
+        product_id: item.product_id,
+        pricegrams_id: item.pricegrams_id,
+        quantity,
+        price: priceValue,
+        newStock: stockValue - quantity
+      });
     }
 
-    // 3️⃣ Get new order number
-    const lastOrderNumberResult = await pool.query(
-      `SELECT order_number FROM public.tbl_order ORDER BY order_id DESC LIMIT 1`
-    );
+    totalAmount = Number(totalAmount.toFixed(2));
 
     const now = new Date();
 
-    const day = String(now.getDate()).padStart(2, '0');
-    const month = String(now.getMonth() + 1).padStart(2, '0');
+    const day = String(now.getDate()).padStart(2, "0");
+    const month = String(now.getMonth() + 1).padStart(2, "0");
     const year = String(now.getFullYear()).slice(-2);
 
     const datePrefix = `AF_${day}${month}${year}`;
 
-    const countResult = await pool.query(
-      `
-          SELECT COUNT(*) AS count
-          FROM tbl_order
-          WHERE order_number LIKE $1
-          `,
+    await client.query(
+      `SELECT pg_advisory_xact_lock(hashtext($1))`,
+      [datePrefix]
+    );
+
+    const countResult = await client.query(
+      `SELECT COUNT(*) AS count
+       FROM public.tbl_order
+       WHERE order_number LIKE $1`,
       [`${datePrefix}_%`]
     );
 
     const count = Number(countResult.rows[0].count) + 1;
-    const newOrderNumber = `${datePrefix}_${String(count).padStart(4, '0')}`;
 
-    // 4️⃣ Insert into tbl_order
-    const orderResult = await pool.query(
+    const newOrderNumber = `${datePrefix}_${String(count).padStart(4, "0")}`;
+
+    const orderResult = await client.query(
       `INSERT INTO public.tbl_order
-      (order_number, user_id, first_name, last_name, address, city, state, pincode, phonenumber, delivery_charges, total_amount, order_status, order_date)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'Pending',NOW()) RETURNING *`,
-      [newOrderNumber, user_id, first_name, last_name, address, city, state, pincode, phonenumber, delivery_charges, totalAmount]
+      (
+        order_number,
+        user_id,
+        first_name,
+        last_name,
+        address,
+        city,
+        state,
+        pincode,
+        phonenumber,
+        delivery_charges,
+        total_amount,
+        order_status,
+        order_date
+      )
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'Pending', NOW())
+      RETURNING *`,
+      [
+        newOrderNumber,
+        userId,
+        first_name.trim(),
+        last_name?.trim() || null,
+        address.trim(),
+        city.trim(),
+        state.trim(),
+        pincode.trim(),
+        phonenumber.trim(),
+        deliveryCharges,
+        totalAmount
+      ]
     );
 
     const order = orderResult.rows[0];
 
-    // 5️⃣ Insert each item into tbl_order_items and reduce stock from tbl_grams
-    for (let item of cartItems) {
-      const gramsResult = await pool.query(
-        'SELECT stock, price FROM public.tbl_grams WHERE pricegrams_id = $1',
-        [item.pricegrams_id]
-      );
-      const gramsData = gramsResult.rows[0];
-
-      const price = parseFloat(gramsData.price || 0);
-      const currentStock = parseInt(gramsData.stock || 0);
-      const newStock = currentStock - item.quantity;
-
-      // Add order item
-      await pool.query(
-        `INSERT INTO public.tbl_order_items (order_id, product_id, pricegrams_id, quantity, price)
-         VALUES ($1, $2, $3, $4, $5)`,
-        [order.order_id, item.product_id, item.pricegrams_id, item.quantity, price]
+    for (const item of orderItems) {
+      await client.query(
+        `INSERT INTO public.tbl_order_items
+        (order_id, product_id, pricegrams_id, quantity, price)
+        VALUES ($1, $2, $3, $4, $5)`,
+        [
+          order.order_id,
+          item.product_id,
+          item.pricegrams_id,
+          item.quantity,
+          item.price
+        ]
       );
 
-      // Update stock in tbl_grams
-      await pool.query(
-        `UPDATE public.tbl_grams SET stock = $1 WHERE pricegrams_id = $2`,
-        [newStock, item.pricegrams_id]
+      await client.query(
+        `UPDATE public.tbl_grams
+         SET stock = $1
+         WHERE pricegrams_id = $2`,
+        [item.newStock, item.pricegrams_id]
       );
     }
 
-    // 6️⃣ Clear cart after order success
-    await pool.query('DELETE FROM public.tbl_cart WHERE user_id = $1', [user_id]);
+    await client.query(
+      `DELETE FROM public.tbl_cart
+       WHERE user_id = $1`,
+      [userId]
+    );
 
-    res.status(200).json({
+    await client.query("COMMIT");
+
+    return res.status(200).json({
       statusCode: 200,
-      message: 'Order placed successfully',
+      message: "Order placed successfully",
       order
     });
 
   } catch (error) {
-    console.error('Error in addOrder:', error);
-    res.status(500).json({ message: error.message || 'Internal server error' });
+    if (client) {
+      await client.query("ROLLBACK");
+    }
+
+    console.error("Error in addOrder:", error);
+
+    return res.status(500).json({
+      statusCode: 500,
+      message: "Internal server error"
+    });
+
+  } finally {
+    if (client) {
+      client.release();
+    }
   }
 };
 
@@ -155,7 +310,7 @@ exports.getOrderDetailsByUserId = async (req, res) => {
     // For each order, get order items details
     for (let order of orders) {
       const itemsResult = await pool.query(
-        `SELECT 
+        `SELECT
                     oi.product_id,
                     p.product_name,
                     p.product_image,
@@ -192,7 +347,7 @@ exports.getorders = async (req, res) => {
 
     if (order_status) {
       result = await pool.query(
-        `SELECT 
+        `SELECT
             o.order_id,
             o.order_number,
             u.first_name,
@@ -213,7 +368,7 @@ exports.getorders = async (req, res) => {
       );
     } else {
       result = await pool.query(
-        `SELECT 
+        `SELECT
             o.order_id,
             o.order_number,
             u.first_name,
@@ -257,7 +412,7 @@ exports.getOrderItems = async (req, res) => {
   try {
     // Fetch order items
     const itemsResult = await pool.query(`
-      SELECT 
+      SELECT
         oi.order_items_id,
         oi.quantity,
         oi.price AS item_price,
@@ -265,15 +420,15 @@ exports.getOrderItems = async (req, res) => {
         pg.price AS price_per_gram,
         p.product_name,
         p.product_image
-      FROM 
+      FROM
         tbl_order_items oi
-      JOIN 
+      JOIN
         tbl_grams pg ON oi.pricegrams_id = pg.pricegrams_id
-      JOIN 
+      JOIN
         tbl_product p ON oi.product_id = p.product_id
-      WHERE 
+      WHERE
         oi.order_id = $1
-      ORDER BY 
+      ORDER BY
         oi.order_items_id ASC
     `, [order_id]);
 
@@ -287,8 +442,8 @@ exports.getOrderItems = async (req, res) => {
 
     // Fetch total amount
     const totalAmountResult = await pool.query(`
-      SELECT total_amount 
-      FROM tbl_order 
+      SELECT total_amount
+      FROM tbl_order
       WHERE order_id = $1
     `, [order_id]);
 
@@ -328,7 +483,7 @@ exports.updateOrderStatus = async (req, res) => {
 
     const updateStatusQuery = `
             UPDATE public.tbl_order
-            SET order_status = $1 
+            SET order_status = $1
             WHERE order_id = $2
             RETURNING order_id, order_status
         `;

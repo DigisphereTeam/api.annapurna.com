@@ -5,12 +5,23 @@ const { sendforgotpasswordOtpMail } = require("../utils/mailConfig");
 
 
 exports.userRegister = async (req, res) => {
-    const { first_name, last_name, email, phone_number, password, confirm_password } = req.body
+    const {
+        first_name,
+        last_name,
+        email,
+        phone_number,
+        password,
+        confirm_password,
+        city,
+        pincode
+    } = req.body || {};
 
     try {
-        if (!email, !password) {
-            return res.status(400).json({ error: 'email and password are required' });
-
+        if (!email || !password) {
+            return res.status(400).json({
+                statusCode: 400,
+                message: "Email and password are required"
+            });
         }
 
         if (password !== confirm_password) {
@@ -19,29 +30,51 @@ exports.userRegister = async (req, res) => {
                 message: "Password and Confirm Password must be the same"
             });
         }
-        const existUser = await pool.query('SELECT * FROM public.tbl_users WHERE email=$1', [email]);
+
+        const existUser = await pool.query(
+            "SELECT * FROM public.tbl_users WHERE email = $1",
+            [email]
+        );
+
         if (existUser.rows.length > 0) {
             return res.status(400).json({
-                stausCode: 400,
-                message: 'email already exists'
+                statusCode: 400,
+                message: "Email already exists"
             });
         }
 
         const hashedPassword = await bcrypt.hash(password, 10);
-        const user = await pool.query(
-            'INSERT INTO public.tbl_users(first_name,last_name,email,phone_number,password,confirm_password) VALUES($1,$2,$3,$4,$5,$6)',
-            [first_name, last_name, email, phone_number, hashedPassword, hashedPassword]
-        )
 
-        res.status(200).json({
-            statusCode: 200,
-            message: 'User Added Successfully',
-            user: user.rows[0],
-        })
+        const user = await pool.query(
+            `INSERT INTO public.tbl_users
+            (first_name, last_name, email, phone_number, password, confirm_password, city, pincode)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            RETURNING user_id, first_name, last_name, email, phone_number, city, pincode`,
+            [
+                first_name,
+                last_name,
+                email,
+                phone_number,
+                hashedPassword,
+                hashedPassword,
+                city || null,
+                pincode || null
+            ]
+        );
+
+        return res.status(201).json({
+            statusCode: 201,
+            message: "User Added Successfully",
+            user: user.rows[0]
+        });
+
     } catch (error) {
-        res.status(500).json({ message: error.message || 'Internal server error' })
+        return res.status(500).json({
+            statusCode: 500,
+            message: error.message || "Internal server error"
+        });
     }
-}
+};
 
 exports.userSignin = async (req, res) => {
     const { email, password } = req.body;
@@ -218,7 +251,7 @@ exports.getallusers = async (req, res) => {
     try {
         const alluser = await pool.query(`
             SELECT  user_id , first_name , last_name, email,phone_number,street,city,state,pincode
-            FROM tbl_users 
+            FROM tbl_users
             ORDER BY user_id DESC
             `);
         res.status(200).json({
