@@ -14,10 +14,11 @@ exports.createMembershipPlan = async (req, res) => {
       status
     } = req.body;
 
-    // Validate required fields
     if (
-      !plan_name?.trim() ||
-      !plan_description?.trim() ||
+      typeof plan_name !== "string" ||
+      !plan_name.trim() ||
+      typeof plan_description !== "string" ||
+      !plan_description.trim() ||
       monthly_price === undefined ||
       yearly_price === undefined ||
       !Array.isArray(monthly_benefits) ||
@@ -30,8 +31,9 @@ exports.createMembershipPlan = async (req, res) => {
       });
     }
 
-    // Validate prices
     if (
+      monthly_price === null ||
+      yearly_price === null ||
       !Number.isFinite(Number(monthly_price)) ||
       !Number.isFinite(Number(yearly_price)) ||
       Number(monthly_price) < 0 ||
@@ -44,15 +46,18 @@ exports.createMembershipPlan = async (req, res) => {
       });
     }
 
-    // Combine monthly and yearly benefits
     const allBenefits = [
       ...monthly_benefits,
       ...yearly_benefits
     ];
 
-    // Validate benefit objects
-    for (const benefit of allBenefits) {
+    const allowedBenefitKeys = [
+      "benefit_type_id",
+      "benefit_description",
+      "benefit_value"
+    ];
 
+    for (const benefit of allBenefits) {
       if (
         !benefit ||
         typeof benefit !== "object" ||
@@ -65,9 +70,19 @@ exports.createMembershipPlan = async (req, res) => {
         });
       }
 
-      // Validate benefit description
+      const invalidKeys = Object.keys(benefit).filter(
+        key => !allowedBenefitKeys.includes(key)
+      );
+
+      if (invalidKeys.length > 0) {
+        return res.status(400).json({
+          success: false,
+          statusCode: 400,
+          message: "Only benefit_type_id, benefit_description and benefit_value are allowed"
+        });
+      }
+
       if (
-        !benefit.benefit_description ||
         typeof benefit.benefit_description !== "string" ||
         !benefit.benefit_description.trim()
       ) {
@@ -78,50 +93,38 @@ exports.createMembershipPlan = async (req, res) => {
         });
       }
 
-      // Validate predefined benefit type
       if (
         benefit.benefit_type_id !== null &&
         benefit.benefit_type_id !== undefined
       ) {
         if (
           !Number.isInteger(Number(benefit.benefit_type_id)) ||
-          Number(benefit.benefit_type_id) <= 0 ||
-          typeof benefit.benefit_value !== "string" ||
-          !benefit.benefit_value.trim()
+          Number(benefit.benefit_type_id) <= 0
         ) {
           return res.status(400).json({
             success: false,
             statusCode: 400,
-            message: "Valid benefit type ID and benefit value are required"
-          });
-        }
-      } else {
-        // Validate custom benefit
-        if (
-          typeof benefit.benefit_name !== "string" ||
-          !benefit.benefit_name.trim()
-        ) {
-          return res.status(400).json({
-            success: false,
-            statusCode: 400,
-            message: "Benefit name is required when benefit type ID is not provided"
-          });
-        }
-
-        if (
-          typeof benefit.benefit_value !== "string" ||
-          !benefit.benefit_value.trim()
-        ) {
-          return res.status(400).json({
-            success: false,
-            statusCode: 400,
-            message: "Benefit value is required"
+            message: "Valid benefit type ID is required"
           });
         }
       }
+
+      if (
+        benefit.benefit_value !== null &&
+        benefit.benefit_value !== undefined &&
+        (
+          typeof benefit.benefit_value !== "string" ||
+          !benefit.benefit_value.trim()
+        )
+      ) {
+        return res.status(400).json({
+          success: false,
+          statusCode: 400,
+          message: "Benefit value must be a non-empty string or null"
+        });
+      }
     }
 
-    // Get unique benefit type IDs
     const benefitTypeIds = [
       ...new Set(
         allBenefits
@@ -134,7 +137,6 @@ exports.createMembershipPlan = async (req, res) => {
       )
     ];
 
-    // Check whether benefit type IDs exist
     if (benefitTypeIds.length > 0) {
       const benefitTypes = await pool.query(
         `
@@ -154,7 +156,6 @@ exports.createMembershipPlan = async (req, res) => {
       }
     }
 
-    // Calculate yearly savings
     const monthlyPrice = Number(monthly_price);
     const yearlyPrice = Number(yearly_price);
 
@@ -172,7 +173,6 @@ exports.createMembershipPlan = async (req, res) => {
         )
         : 0;
 
-    // Insert membership plan
     const result = await pool.query(
       `
         INSERT INTO tbl_membership_plans (
@@ -198,8 +198,8 @@ exports.createMembershipPlan = async (req, res) => {
         yearlyPrice,
         JSON.stringify(monthly_benefits),
         JSON.stringify(yearly_benefits),
-        button_text?.trim() || null,
-        badge_text?.trim() || null,
+        typeof button_text === "string" ? button_text.trim() || null : null,
+        typeof badge_text === "string" ? badge_text.trim() || null : null,
         status || "ACTIVE",
         yearlySavings,
         yearlyDiscountPercentage
@@ -231,7 +231,6 @@ exports.createMembershipPlan = async (req, res) => {
     });
   }
 };
-
 
 
 exports.getMembershipPlans = async (req, res) => {
@@ -319,7 +318,14 @@ exports.updateMembershipPlan = async (req, res) => {
       status
     } = req.body;
 
-    // Check whether membership plan exists
+    if (!Number.isInteger(Number(id)) || Number(id) <= 0) {
+      return res.status(400).json({
+        success: false,
+        statusCode: 400,
+        message: "Valid membership plan ID is required"
+      });
+    }
+
     const existingPlan = await pool.query(
       `SELECT * FROM tbl_membership_plans WHERE id = $1`,
       [id]
@@ -335,13 +341,27 @@ exports.updateMembershipPlan = async (req, res) => {
 
     const plan = existingPlan.rows[0];
 
-    // Validate prices
+    if (
+      (plan_name !== undefined &&
+        (typeof plan_name !== "string" || !plan_name.trim())) ||
+      (plan_description !== undefined &&
+        (typeof plan_description !== "string" || !plan_description.trim()))
+    ) {
+      return res.status(400).json({
+        success: false,
+        statusCode: 400,
+        message: "Valid plan name and description are required"
+      });
+    }
+
     if (
       (monthly_price !== undefined &&
-        (!Number.isFinite(Number(monthly_price)) ||
+        (monthly_price === null ||
+          !Number.isFinite(Number(monthly_price)) ||
           Number(monthly_price) < 0)) ||
       (yearly_price !== undefined &&
-        (!Number.isFinite(Number(yearly_price)) ||
+        (yearly_price === null ||
+          !Number.isFinite(Number(yearly_price)) ||
           Number(yearly_price) < 0))
     ) {
       return res.status(400).json({
@@ -351,18 +371,6 @@ exports.updateMembershipPlan = async (req, res) => {
       });
     }
 
-    // Get updated or existing prices
-    const monthlyPrice =
-      monthly_price !== undefined
-        ? Number(monthly_price)
-        : Number(plan.monthly_price);
-
-    const yearlyPrice =
-      yearly_price !== undefined
-        ? Number(yearly_price)
-        : Number(plan.yearly_price);
-
-    // Validate benefits only when provided
     if (
       monthly_benefits !== undefined &&
       !Array.isArray(monthly_benefits)
@@ -385,15 +393,18 @@ exports.updateMembershipPlan = async (req, res) => {
       });
     }
 
-    // Combine benefits being updated
     const allBenefits = [
       ...(monthly_benefits || []),
       ...(yearly_benefits || [])
     ];
 
-    // Validate benefit objects
-    for (const benefit of allBenefits) {
+    const allowedBenefitKeys = [
+      "benefit_type_id",
+      "benefit_description",
+      "benefit_value"
+    ];
 
+    for (const benefit of allBenefits) {
       if (
         !benefit ||
         typeof benefit !== "object" ||
@@ -406,7 +417,18 @@ exports.updateMembershipPlan = async (req, res) => {
         });
       }
 
-      // Benefit description is required
+      const invalidKeys = Object.keys(benefit).filter(
+        key => !allowedBenefitKeys.includes(key)
+      );
+
+      if (invalidKeys.length > 0) {
+        return res.status(400).json({
+          success: false,
+          statusCode: 400,
+          message: "Only benefit_type_id, benefit_description and benefit_value are allowed"
+        });
+      }
+
       if (
         typeof benefit.benefit_description !== "string" ||
         !benefit.benefit_description.trim()
@@ -418,39 +440,38 @@ exports.updateMembershipPlan = async (req, res) => {
         });
       }
 
-      // Predefined benefit
       if (
         benefit.benefit_type_id !== null &&
         benefit.benefit_type_id !== undefined
       ) {
         if (
           !Number.isInteger(Number(benefit.benefit_type_id)) ||
-          Number(benefit.benefit_type_id) <= 0 ||
-          typeof benefit.benefit_value !== "string" ||
-          !benefit.benefit_value.trim()
+          Number(benefit.benefit_type_id) <= 0
         ) {
           return res.status(400).json({
             success: false,
             statusCode: 400,
-            message: "Valid benefit type ID and benefit value are required"
-          });
-        }
-      } else {
-        // Custom benefit
-        if (
-          typeof benefit.benefit_name !== "string" ||
-          !benefit.benefit_name.trim()
-        ) {
-          return res.status(400).json({
-            success: false,
-            statusCode: 400,
-            message: "Benefit name is required when benefit type ID is not provided"
+            message: "Valid benefit type ID is required"
           });
         }
       }
+
+      if (
+        benefit.benefit_value !== null &&
+        benefit.benefit_value !== undefined &&
+        (
+          typeof benefit.benefit_value !== "string" ||
+          !benefit.benefit_value.trim()
+        )
+      ) {
+        return res.status(400).json({
+          success: false,
+          statusCode: 400,
+          message: "Benefit value must be a non-empty string or null"
+        });
+      }
     }
 
-    // Get unique benefit type IDs
     const benefitTypeIds = [
       ...new Set(
         allBenefits
@@ -463,7 +484,6 @@ exports.updateMembershipPlan = async (req, res) => {
       )
     ];
 
-    // Validate benefit type IDs
     if (benefitTypeIds.length > 0) {
       const benefitTypes = await pool.query(
         `
@@ -483,7 +503,16 @@ exports.updateMembershipPlan = async (req, res) => {
       }
     }
 
-    // Calculate yearly savings
+    const monthlyPrice =
+      monthly_price !== undefined
+        ? Number(monthly_price)
+        : Number(plan.monthly_price);
+
+    const yearlyPrice =
+      yearly_price !== undefined
+        ? Number(yearly_price)
+        : Number(plan.yearly_price);
+
     const annualMonthlyPrice = monthlyPrice * 12;
 
     const yearlySavings = Math.max(
@@ -498,7 +527,6 @@ exports.updateMembershipPlan = async (req, res) => {
         )
         : 0;
 
-    // Update membership plan
     const result = await pool.query(
       `
         UPDATE tbl_membership_plans
@@ -519,8 +547,8 @@ exports.updateMembershipPlan = async (req, res) => {
         RETURNING *
       `,
       [
-        plan_name,
-        plan_description,
+        plan_name !== undefined ? plan_name.trim() : null,
+        plan_description !== undefined ? plan_description.trim() : null,
         monthly_price !== undefined ? monthlyPrice : null,
         yearly_price !== undefined ? yearlyPrice : null,
         monthly_benefits !== undefined
@@ -529,9 +557,13 @@ exports.updateMembershipPlan = async (req, res) => {
         yearly_benefits !== undefined
           ? JSON.stringify(yearly_benefits)
           : null,
-        button_text,
-        badge_text,
-        status,
+        button_text !== undefined
+          ? (typeof button_text === "string" ? button_text.trim() : null)
+          : null,
+        badge_text !== undefined
+          ? (typeof badge_text === "string" ? badge_text.trim() : null)
+          : null,
+        status !== undefined ? status : null,
         yearlySavings,
         yearlyDiscountPercentage,
         id
@@ -563,8 +595,6 @@ exports.updateMembershipPlan = async (req, res) => {
     });
   }
 };
-
-
 
 
 exports.getMembershipBenefitTypes = async (req, res) => {
@@ -647,6 +677,53 @@ exports.addMembershipBenefitType = async (req, res) => {
       success: false,
       statusCode: 500,
       message: "Internal server error"
+    });
+  }
+};
+
+exports.getUserBillingHistory = async (req, res) => {
+  try {
+    const userId = req.user.user_id;
+
+    const result = await pool.query(
+      `SELECT
+          p.payment_id,
+          p.plan_id,
+          mp.plan_name,
+          p.subscription_type,
+          p.base_amount,
+          p.discount_amount,
+          p.tax_amount,
+          p.payable_amount,
+          p.currency,
+          p.payment_method,
+          p.gateway_order_id,
+          p.gateway_payment_id,
+          p.gateway_status,
+          p.payment_status,
+          p.created_at
+       FROM tbl_membership_payments p
+       LEFT JOIN tbl_membership_plans mp
+          ON mp.id = p.plan_id
+       WHERE p.user_id = $1
+       ORDER BY p.created_at DESC`,
+      [userId]
+    );
+
+    return res.status(200).json({
+      success: true,
+      statusCode: 200,
+      message: "Billing history retrieved successfully",
+      data: result.rows
+    });
+
+  } catch (error) {
+    console.error("Get user billing history error:", error);
+
+    return res.status(500).json({
+      success: false,
+      statusCode: 500,
+      message: "Failed to retrieve billing history"
     });
   }
 };
