@@ -130,14 +130,12 @@ exports.userSignin = async (req, res) => {
         return res.status(200).json({
             statusCode: 200,
             message: "Login Successful",
-            data: {
+            user: {
                 token,
-                user: {
-                    user_id: user.user_id,
-                    email: user.email,
-                    first_name: user.first_name,
-                    last_name: user.last_name
-                }
+                user_id: user.user_id,
+                email: user.email,
+                first_name: user.first_name,
+                last_name: user.last_name
             }
         });
     } catch (error) {
