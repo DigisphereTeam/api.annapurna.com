@@ -1,4 +1,3 @@
-
 const crypto = require("crypto");
 const pool = require("../db/db");
 const razorpay = require("../config/razorpay");
@@ -102,7 +101,7 @@ const calculateMembershipAmount = async (planId, subscriptionType) => {
 };
 
 
-exports.createOrder = async (req, res) => {
+exports.createMembershipOrder = async (req, res) => {
   try {
     const userId = req.user.user_id;
     const { plan_id, subscription_type } = req.body || {};
@@ -144,8 +143,6 @@ exports.createOrder = async (req, res) => {
     }
 
     const payableAmount = Number(amountData.payable_amount);
-
-    console.log("payable_amount", payableAmount)
 
     if (
       !Number.isFinite(payableAmount) ||
@@ -246,8 +243,6 @@ exports.verifyPayment = async (req, res) => {
   let transactionStarted = false;
 
   try {
-    client = await pool.connect();
-
     const userId = req.user.user_id;
 
     const {
@@ -270,6 +265,12 @@ exports.verifyPayment = async (req, res) => {
       });
     }
 
+    if (!process.env.RAZORPAY_KEY_SECRET) {
+      throw new Error("Razorpay key secret is not configured");
+    }
+
+    client = await pool.connect();
+
     await client.query("BEGIN");
     transactionStarted = true;
 
@@ -282,7 +283,7 @@ exports.verifyPayment = async (req, res) => {
       [razorpay_order_id, userId]
     );
 
-    if (paymentResult.rows.length === 0) {
+    if (paymentResult.rowCount === 0) {
       await client.query("ROLLBACK");
       transactionStarted = false;
 
@@ -320,13 +321,8 @@ exports.verifyPayment = async (req, res) => {
     }
 
     const expectedSignature = crypto
-      .createHmac(
-        "sha256",
-        process.env.RAZORPAY_KEY_SECRET
-      )
-      .update(
-        `${payment.gateway_order_id}|${razorpay_payment_id}`
-      )
+      .createHmac("sha256", process.env.RAZORPAY_KEY_SECRET)
+      .update(`${razorpay_order_id}|${razorpay_payment_id}`)
       .digest("hex");
 
     const receivedBuffer = Buffer.from(razorpay_signature);
@@ -334,10 +330,7 @@ exports.verifyPayment = async (req, res) => {
 
     if (
       receivedBuffer.length !== expectedBuffer.length ||
-      !crypto.timingSafeEqual(
-        receivedBuffer,
-        expectedBuffer
-      )
+      !crypto.timingSafeEqual(receivedBuffer, expectedBuffer)
     ) {
       await client.query("ROLLBACK");
       transactionStarted = false;
@@ -348,13 +341,13 @@ exports.verifyPayment = async (req, res) => {
       });
     }
 
-    const gatewayPayment =
-      await razorpay.payments.fetch(razorpay_payment_id);
+    const gatewayPayment = await razorpay.payments.fetch(
+      razorpay_payment_id
+    );
 
     if (
       gatewayPayment.order_id !== payment.gateway_order_id ||
-      gatewayPayment.amount !==
-      Math.round(Number(payment.payable_amount) * 100) ||
+      gatewayPayment.amount !== Math.round(Number(payment.payable_amount) * 100) ||
       gatewayPayment.currency !== payment.currency
     ) {
       await client.query("ROLLBACK");
@@ -380,13 +373,9 @@ exports.verifyPayment = async (req, res) => {
     const expiryDate = new Date(startDate);
 
     if (payment.subscription_type === "YEARLY") {
-      expiryDate.setFullYear(
-        expiryDate.getFullYear() + 1
-      );
+      expiryDate.setFullYear(expiryDate.getFullYear() + 1);
     } else if (payment.subscription_type === "MONTHLY") {
-      expiryDate.setMonth(
-        expiryDate.getMonth() + 1
-      );
+      expiryDate.setMonth(expiryDate.getMonth() + 1);
     } else {
       await client.query("ROLLBACK");
       transactionStarted = false;
@@ -402,39 +391,61 @@ exports.verifyPayment = async (req, res) => {
           user_id,
           plan_id,
           subscription_type,
+          amount,
           start_date,
           expiry_date,
           status
        )
-       VALUES ($1, $2, $3, $4, $5, 'ACTIVE')
-       RETURNING membership_id`,
+       VALUES ($1, $2, $3, $4, $5, $6, 'ACTIVE')
+       RETURNING id`,
       [
         userId,
         payment.plan_id,
         payment.subscription_type,
+        payment.payable_amount,
         startDate,
         expiryDate
       ]
     );
 
-    const membershipId =
-      membershipResult.rows[0].membership_id;
+    const membershipId = membershipResult.rows[0].id;
+
+    await client.query(
+      `INSERT INTO tbl_membership_payment_attempts (
+          payment_id,
+          gateway_payment_id,
+          gateway_status,
+          amount,
+          currency
+       )
+       VALUES ($1, $2, 'captured', $3, $4)
+       ON CONFLICT (gateway_payment_id)
+       DO NOTHING`,
+      [
+        payment.payment_id,
+        razorpay_payment_id,
+        Number(gatewayPayment.amount) / 100,
+        gatewayPayment.currency
+      ]
+    );
 
     await client.query(
       `UPDATE tbl_membership_payments
        SET membership_id = $1,
            gateway_payment_id = $2,
            gateway_signature = $3,
-           gateway_status = $4,
+           gateway_status = 'captured',
            payment_status = 'SUCCESS',
+           gateway_error_code = NULL,
+           gateway_error_description = NULL,
+           failure_reason = NULL,
            paid_at = CURRENT_TIMESTAMP,
            updated_at = CURRENT_TIMESTAMP
-       WHERE payment_id = $5`,
+       WHERE payment_id = $4`,
       [
         membershipId,
         razorpay_payment_id,
         razorpay_signature,
-        gatewayPayment.status,
         payment.payment_id
       ]
     );
@@ -472,10 +483,8 @@ exports.verifyPayment = async (req, res) => {
   }
 };
 
-
 exports.razorpayWebhook = async (req, res) => {
   let client;
-  let transactionStarted = false;
 
   try {
     const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET;
@@ -484,7 +493,8 @@ exports.razorpayWebhook = async (req, res) => {
     if (!webhookSecret || !signature || !Buffer.isBuffer(req.body)) {
       return res.status(400).json({
         success: false,
-        message: "Invalid webhook request"
+        statusCode: 400,
+        message: "Invalid webhook request",
       });
     }
 
@@ -493,8 +503,8 @@ exports.razorpayWebhook = async (req, res) => {
       .update(req.body)
       .digest("hex");
 
-    const receivedBuffer = Buffer.from(signature);
-    const expectedBuffer = Buffer.from(expectedSignature);
+    const receivedBuffer = Buffer.from(signature, "hex");
+    const expectedBuffer = Buffer.from(expectedSignature, "hex");
 
     if (
       receivedBuffer.length !== expectedBuffer.length ||
@@ -502,191 +512,231 @@ exports.razorpayWebhook = async (req, res) => {
     ) {
       return res.status(400).json({
         success: false,
-        message: "Invalid webhook signature"
+        statusCode: 400,
+        message: "Invalid webhook signature",
       });
     }
 
-    const webhookData = JSON.parse(req.body.toString("utf8"));
+    const webhookData = JSON.parse(req.body.toString());
+    const event = webhookData.event;
 
-    if (webhookData.event !== "payment.captured") {
+    if (!["payment.captured", "payment.failed"].includes(event)) {
       return res.status(200).json({
         success: true,
-        message: "Webhook event received"
+        statusCode: 200,
+        message: "Webhook event ignored",
       });
     }
 
-    const paymentEntity =
-      webhookData.payload?.payment?.entity;
+    const paymentEntity = webhookData.payload?.payment?.entity;
 
-    if (
-      !paymentEntity?.id ||
-      !paymentEntity?.order_id
-    ) {
+    if (!paymentEntity?.id || !paymentEntity?.order_id) {
       return res.status(400).json({
         success: false,
-        message: "Payment details missing"
+        statusCode: 400,
+        message: "Invalid payment details",
       });
     }
 
-    const gatewayPayment = await razorpay.payments.fetch(
-      paymentEntity.id
-    );
-
-    if (
-      gatewayPayment.status !== "captured" ||
-      gatewayPayment.order_id !== paymentEntity.order_id
-    ) {
-      return res.status(400).json({
-        success: false,
-        message: "Payment verification failed"
-      });
-    }
+    const {
+      id: gatewayPaymentId,
+      order_id: gatewayOrderId,
+      amount,
+      currency,
+      error_code,
+      error_description,
+      error_reason,
+    } = paymentEntity;
 
     client = await pool.connect();
-
     await client.query("BEGIN");
-    transactionStarted = true;
 
     const paymentResult = await client.query(
-      `
-        SELECT *
-        FROM tbl_membership_payments
-        WHERE gateway_order_id = $1
-        FOR UPDATE
-      `,
-      [gatewayPayment.order_id]
+      `SELECT *
+       FROM tbl_membership_payments
+       WHERE gateway_order_id = $1
+       FOR UPDATE`,
+      [gatewayOrderId]
     );
 
-    if (paymentResult.rows.length === 0) {
+    if (paymentResult.rowCount === 0) {
       await client.query("ROLLBACK");
-      transactionStarted = false;
 
       return res.status(200).json({
         success: true,
-        message: "No matching payment order found"
+        statusCode: 200,
+        message: "Payment order not found. Webhook ignored",
       });
     }
 
     const payment = paymentResult.rows[0];
 
-    if (payment.payment_status === "SUCCESS") {
-      await client.query("COMMIT");
-      transactionStarted = false;
-
-      return res.status(200).json({
-        success: true,
-        message: "Payment already processed"
-      });
-    }
+    const expectedAmount = Math.round(
+      Number(payment.payable_amount) * 100
+    );
 
     if (
-      gatewayPayment.amount !==
-      Math.round(Number(payment.payable_amount) * 100) ||
-      gatewayPayment.currency !== payment.currency
+      Number(amount) !== expectedAmount ||
+      currency !== payment.currency
     ) {
       await client.query("ROLLBACK");
-      transactionStarted = false;
-
-      return res.status(400).json({
-        success: false,
-        message: "Payment amount or currency mismatch"
-      });
-    }
-
-    if (payment.payment_status !== "PENDING") {
-      await client.query("ROLLBACK");
-      transactionStarted = false;
 
       return res.status(200).json({
         success: true,
-        message: "Payment is not in a processable state"
+        statusCode: 200,
+        message: "Payment amount or currency mismatch",
+      });
+    }
+
+    const attemptStatus =
+      event === "payment.captured" ? "captured" : "failed";
+
+    await client.query(
+      `INSERT INTO tbl_membership_payment_attempts (
+         payment_id,
+         gateway_payment_id,
+         gateway_status,
+         amount,
+         currency,
+         error_code,
+         error_description,
+         error_reason
+       )
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+       ON CONFLICT (gateway_payment_id)
+       DO UPDATE SET
+         gateway_status = EXCLUDED.gateway_status,
+         error_code = EXCLUDED.error_code,
+         error_description = EXCLUDED.error_description,
+         error_reason = EXCLUDED.error_reason,
+         updated_at = CURRENT_TIMESTAMP`,
+      [
+        payment.payment_id,
+        gatewayPaymentId,
+        attemptStatus,
+        Number(amount) / 100,
+        currency,
+        error_code || null,
+        error_description || null,
+        error_reason || null,
+      ]
+    );
+
+    if (event === "payment.failed") {
+      if (payment.payment_status !== "SUCCESS") {
+        await client.query(
+          `UPDATE tbl_membership_payments
+           SET gateway_payment_id = $1,
+               gateway_status = 'failed',
+               payment_status = 'FAILED',
+               gateway_error_code = $2,
+               gateway_error_description = $3,
+               failure_reason = $4,
+               updated_at = CURRENT_TIMESTAMP
+           WHERE payment_id = $5`,
+          [
+            gatewayPaymentId,
+            error_code || null,
+            error_description || null,
+            error_reason || null,
+            payment.payment_id,
+          ]
+        );
+      }
+
+      await client.query("COMMIT");
+
+      return res.status(200).json({
+        success: true,
+        statusCode: 200,
+        message: "Failed payment attempt recorded",
+      });
+    }
+
+    if (payment.payment_status === "SUCCESS") {
+      await client.query("COMMIT");
+
+      return res.status(200).json({
+        success: true,
+        statusCode: 200,
+        message: "Payment already processed",
       });
     }
 
     const startDate = new Date();
     const expiryDate = new Date(startDate);
 
-    if (payment.subscription_type === "YEARLY") {
-      expiryDate.setFullYear(
-        expiryDate.getFullYear() + 1
-      );
-    } else if (payment.subscription_type === "MONTHLY") {
-      expiryDate.setMonth(
-        expiryDate.getMonth() + 1
-      );
+    if (payment.subscription_type === "MONTHLY") {
+      expiryDate.setMonth(expiryDate.getMonth() + 1);
+    } else if (payment.subscription_type === "YEARLY") {
+      expiryDate.setFullYear(expiryDate.getFullYear() + 1);
     } else {
       await client.query("ROLLBACK");
-      transactionStarted = false;
 
-      return res.status(400).json({
-        success: false,
-        message: "Invalid subscription type"
+      return res.status(200).json({
+        success: true,
+        statusCode: 200,
+        message: "Invalid subscription type",
       });
     }
 
     const membershipResult = await client.query(
-      `
-        INSERT INTO tbl_user_memberships (
-          user_id,
-          plan_id,
-          subscription_type,
-          start_date,
-          expiry_date,
-          status
-        )
-        VALUES ($1, $2, $3, $4, $5, 'ACTIVE')
-        RETURNING membership_id
-      `,
+      `INSERT INTO tbl_user_memberships (
+         user_id,
+         plan_id,
+         subscription_type,
+         amount,
+         start_date,
+         expiry_date,
+         status
+       )
+       VALUES ($1, $2, $3, $4, $5, $6, 'ACTIVE')
+       RETURNING id`,
       [
         payment.user_id,
         payment.plan_id,
         payment.subscription_type,
+        payment.payable_amount,
         startDate,
-        expiryDate
+        expiryDate,
       ]
     );
 
-    const membershipId =
-      membershipResult.rows[0].membership_id;
+    const membershipId = membershipResult.rows[0].id;
 
     await client.query(
-      `
-        UPDATE tbl_membership_payments
-        SET
-          membership_id = $1,
-          gateway_payment_id = $2,
-          gateway_status = $3,
-          payment_status = 'SUCCESS',
-          paid_at = CURRENT_TIMESTAMP,
-          updated_at = CURRENT_TIMESTAMP
-        WHERE payment_id = $4
-      `,
-      [
-        membershipId,
-        gatewayPayment.id,
-        gatewayPayment.status,
-        payment.payment_id
-      ]
+      `UPDATE tbl_membership_payments
+       SET membership_id = $1,
+           gateway_payment_id = $2,
+           gateway_status = 'captured',
+           payment_status = 'SUCCESS',
+           gateway_error_code = NULL,
+           gateway_error_description = NULL,
+           failure_reason = NULL,
+           paid_at = CURRENT_TIMESTAMP,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE payment_id = $3`,
+      [membershipId, gatewayPaymentId, payment.payment_id]
     );
 
     await client.query("COMMIT");
-    transactionStarted = false;
 
     return res.status(200).json({
       success: true,
-      message: "Webhook processed successfully"
+      statusCode: 200,
+      message: "Payment captured and membership activated successfully",
     });
-
   } catch (error) {
-    if (client && transactionStarted) {
+    if (client) {
       await client.query("ROLLBACK").catch(() => { });
     }
 
-    console.error("Razorpay Webhook Error:", error);
+    console.error("Razorpay webhook error:", error);
 
     return res.status(500).json({
       success: false,
-      message: "Webhook processing failed"
+      statusCode: 500,
+      message: "Unable to process Razorpay webhook",
     });
   } finally {
     if (client) {

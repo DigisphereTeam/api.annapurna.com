@@ -1,14 +1,12 @@
-
 const express = require("express");
-const { createOrder, verifyPayment, razorpayWebhook } = require("../Controller/membershipPaymentController");
+const { verifyPayment, razorpayWebhook, createMembershipOrder } = require("../Controller/membershipPaymentController");
 const authenticateUser = require("../middleware/authMiddleware");
 const membershipPaymentRoutes = express.Router();
-
 
 membershipPaymentRoutes.post(
   "/create-order",
   authenticateUser,
-  createOrder
+  createMembershipOrder
 );
 
 membershipPaymentRoutes.post(
