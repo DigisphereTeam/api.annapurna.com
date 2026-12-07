@@ -1,0 +1,41 @@
+
+const express = require("express");
+const { createOrder, verifyPayment, razorpayWebhook } = require("../Controller/membershipPaymentController");
+const authenticateUser = require("../middleware/authMiddleware");
+const membershipPaymentRoutes = express.Router();
+
+
+membershipPaymentRoutes.post(
+  "/create-order",
+  authenticateUser,
+  createOrder
+);
+
+membershipPaymentRoutes.post(
+  "/webhook",
+  express.raw({ type: "application/json" }),
+  razorpayWebhook
+);
+
+membershipPaymentRoutes.post(
+  "/verify-payment",
+  authenticateUser,
+  verifyPayment
+);
+
+// membershipPaymentRoutes.get(
+//   "/my-payments",
+//   getMyPayments
+// );
+
+// membershipPaymentRoutes.get(
+//   "/:payment_id",
+//   getPaymentById
+// );
+
+// membershipPaymentRoutes.post(
+//   "/:payment_id/refund",
+//   refundPayment
+// );
+
+module.exports = membershipPaymentRoutes;

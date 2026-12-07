@@ -1,5 +1,6 @@
 const pool = require('../db/db');
-const bcrypt = require('bcryptjs');
+const jwt = require("jsonwebtoken");
+const bcrypt = require("bcryptjs");
 const sendErrorResponse = require('../utils/sendErrorResponse.js');
 const { sendforgotpasswordOtpMail } = require("../utils/mailConfig");
 
@@ -79,7 +80,6 @@ exports.userRegister = async (req, res) => {
 exports.userSignin = async (req, res) => {
     const { email, password } = req.body;
 
-
     if (!email || !password) {
         return res.status(400).json({
             statusCode: 400,
@@ -88,20 +88,26 @@ exports.userSignin = async (req, res) => {
     }
 
     try {
-
-        const result = await pool.query("SELECT * FROM tbl_users WHERE email=$1", [email]);
+        const result = await pool.query(
+            `SELECT user_id, email, password, first_name, last_name
+             FROM tbl_users
+             WHERE email = $1`,
+            [email.trim().toLowerCase()]
+        );
 
         if (result.rows.length === 0) {
-            return res.status(404).json({
-                statusCode: 404,
-                message: "User not found"
+            return res.status(401).json({
+                statusCode: 401,
+                message: "Invalid credentials"
             });
         }
 
         const user = result.rows[0];
 
-        const isMatch = await bcrypt.compare(password, user.password);
-
+        const isMatch = await bcrypt.compare(
+            password,
+            user.password
+        );
 
         if (!isMatch) {
             return res.status(401).json({
@@ -110,18 +116,34 @@ exports.userSignin = async (req, res) => {
             });
         }
 
+        const token = jwt.sign(
+            {
+                user_id: user.user_id,
+                role: 'USER'
+            },
+            process.env.JWT_SECRET,
+            {
+                expiresIn: "7d"
+            }
+        );
 
-        res.status(200).json({
+        return res.status(200).json({
             statusCode: 200,
             message: "Login Successful",
-            user
+            data: {
+                token,
+                user_id: user.user_id,
+                email: user.email,
+                first_name: user.first_name,
+                last_name: user.last_name
+            }
         });
-
     } catch (error) {
         console.error("Error during login:", error);
-        res.status(500).json({
+
+        return res.status(500).json({
             statusCode: 500,
-            message: error.message || "Internal Server Error"
+            message: "Internal Server Error"
         });
     }
 };
