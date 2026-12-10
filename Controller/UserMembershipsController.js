@@ -325,24 +325,32 @@ exports.getMemberMembershipDetails = async (req, res) => {
     `;
 
     const paymentsQuery = `
-        SELECT
-          p.payment_id,
-          p.membership_id,
-          p.plan_id,
-          mp.plan_name,
-          p.subscription_type,
-          p.payable_amount,
-          p.currency,
-          p.transaction_id,
-          p.payment_method,
-          p.payment_status,
-          p.paid_at,
-          p.created_at
-        FROM tbl_membership_payments p
-        LEFT JOIN tbl_membership_plans mp
-          ON mp.id = p.plan_id
-        WHERE p.user_id = $1
-        ORDER BY p.created_at DESC
+          SELECT
+            p.payment_id,
+            p.membership_id,
+            p.plan_id,
+            mp.plan_name,
+            p.subscription_type,
+            p.payable_amount,
+            p.currency,
+            p.transaction_id,
+            p.payment_method,
+            p.payment_status,
+            p.paid_at,
+            p.created_at,
+            um.start_date,
+            um.expiry_date,
+            um.status AS membership_status,
+            um.auto_renew,
+            um.renewed_from_membership_id
+          FROM tbl_membership_payments p
+          LEFT JOIN tbl_membership_plans mp
+            ON mp.id = p.plan_id
+          LEFT JOIN tbl_user_memberships um
+            ON um.id = p.membership_id
+            AND um.user_id = p.user_id
+          WHERE p.user_id = $1
+          ORDER BY p.created_at DESC
         `;
 
     const [customerResult, membershipResult, paymentsResult] =
@@ -373,6 +381,8 @@ exports.getMemberMembershipDetails = async (req, res) => {
       payment_method: payment.payment_method,
       transaction_reference: payment.transaction_id,
       status: payment.payment_status,
+      membership_start_date: payment.start_date,
+      membership_expiry_date: payment.expiry_date,
       created_at: payment.created_at
     }));
 
@@ -450,25 +460,32 @@ exports.getMyMembershipDetails = async (req, res) => {
     `;
 
     const paymentsQuery = `
-      SELECT
-        p.payment_id,
-        p.membership_id,
-        p.plan_id,
-        mp.plan_name,
-        p.subscription_type,
-        p.payable_amount,
-        p.currency,
-        p.transaction_id,
-        p.payment_method,
-        p.payment_status,
-        p.paid_at,
-        p.created_at
-      FROM tbl_membership_payments p
-      LEFT JOIN tbl_membership_plans mp
-        ON mp.id = p.plan_id
-      WHERE p.user_id = $1
-      ORDER BY p.created_at DESC
-    `;
+        SELECT
+          p.payment_id,
+          p.membership_id,
+          p.plan_id,
+          mp.plan_name,
+          p.subscription_type,
+          p.payable_amount,
+          p.currency,
+          p.transaction_id,
+          p.payment_method,
+          p.payment_status,
+          p.paid_at,
+          p.created_at,
+          um.start_date,
+          um.expiry_date,
+          um.status AS membership_status,
+          um.auto_renew
+        FROM tbl_membership_payments p
+        LEFT JOIN tbl_membership_plans mp
+          ON mp.id = p.plan_id
+        LEFT JOIN tbl_user_memberships um
+          ON um.id = p.membership_id
+          AND um.user_id = p.user_id
+        WHERE p.user_id = $1
+        ORDER BY p.created_at DESC
+      `;
 
     const [membershipResult, paymentsResult] = await Promise.all([
       pool.query(membershipsQuery, [user_id]),
@@ -510,6 +527,10 @@ exports.getMyMembershipDetails = async (req, res) => {
       payment_method: payment.payment_method,
       transaction_reference: payment.transaction_id,
       payment_status: payment.payment_status,
+      membership_start_date: payment.start_date,
+      membership_expiry_date: payment.expiry_date,
+      membership_status: payment.membership_status,
+      auto_renew: payment.auto_renew,
       paid_at: payment.paid_at,
       created_at: payment.created_at
     }));
