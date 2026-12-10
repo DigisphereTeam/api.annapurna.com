@@ -608,6 +608,7 @@ exports.updateShippingDetails = async (req, res) => {
     });
   }
 };
+
 exports.createPayment = async (req, res) => {
   const { user_id } = req.body;
 
@@ -656,6 +657,393 @@ exports.createPayment = async (req, res) => {
   }
 };
 
+exports.createOrder = async (req, res) => {
+  const {
+    user_id,
+    is_new_address = false,
+    first_name,
+    last_name,
+    address,
+    city,
+    state,
+    pincode,
+    phonenumber,
+    delivery_charges = 0
+  } = req.body || {};
+
+  if (!Number.isInteger(Number(user_id)) || Number(user_id) <= 0) {
+    return res.status(400).json({
+      statusCode: 400,
+      message: "Valid user ID is required"
+    });
+  }
+
+  if (typeof is_new_address !== "boolean") {
+    return res.status(400).json({
+      statusCode: 400,
+      message: "is_new_address must be a boolean"
+    });
+  }
+
+  if (
+    !first_name?.trim() ||
+    !address?.trim() ||
+    !city?.trim() ||
+    !state?.trim() ||
+    !pincode?.trim() ||
+    !phonenumber?.trim()
+  ) {
+    return res.status(400).json({
+      statusCode: 400,
+      message: "First name, address, city, state, pincode and phone number are required"
+    });
+  }
+
+  const userId = Number(user_id);
+  const deliveryCharges = Number(delivery_charges);
+
+  if (!Number.isFinite(deliveryCharges) || deliveryCharges < 0) {
+    return res.status(400).json({
+      statusCode: 400,
+      message: "Valid delivery charges are required"
+    });
+  }
+
+  let client;
+
+  try {
+    client = await pool.connect();
+
+    await client.query("BEGIN");
+
+    if (is_new_address) {
+      await client.query(
+        `INSERT INTO public.tbl_user_addresses
+        (user_id, first_name, last_name, address, city, state, pincode, phone_number)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+        [
+          userId,
+          first_name.trim(),
+          last_name?.trim() || null,
+          address.trim(),
+          city.trim(),
+          state.trim(),
+          pincode.trim(),
+          phonenumber.trim()
+        ]
+      );
+    }
+
+    const cartResult = await client.query(
+      `SELECT *
+       FROM public.tbl_cart
+       WHERE user_id = $1
+       FOR UPDATE`,
+      [userId]
+    );
+
+    if (cartResult.rows.length === 0) {
+      await client.query("ROLLBACK");
+
+      return res.status(400).json({
+        statusCode: 400,
+        message: "Cart is empty"
+      });
+    }
+
+    let totalAmount = 0;
+    const orderItems = [];
+
+    for (const item of cartResult.rows) {
+      const gramsResult = await client.query(
+        `SELECT stock, price
+         FROM public.tbl_grams
+         WHERE pricegrams_id = $1
+         FOR UPDATE`,
+        [item.pricegrams_id]
+      );
+
+      const gramsData = gramsResult.rows[0];
+
+      if (!gramsData) {
+        await client.query("ROLLBACK");
+
+        return res.status(400).json({
+          statusCode: 400,
+          message: `Grams entry with ID ${item.pricegrams_id} not found`
+        });
+      }
+
+      const stock = Number(gramsData.stock || 0);
+      const price = Number(gramsData.price);
+      const quantity = Number(item.quantity);
+
+      if (!Number.isInteger(quantity) || quantity <= 0) {
+        await client.query("ROLLBACK");
+
+        return res.status(400).json({
+          statusCode: 400,
+          message: "Invalid cart item quantity"
+        });
+      }
+
+      if (stock < quantity) {
+        await client.query("ROLLBACK");
+
+        return res.status(400).json({
+          statusCode: 400,
+          message: `Insufficient stock for product ID ${item.product_id}`
+        });
+      }
+
+      if (!Number.isFinite(price) || price < 0) {
+        await client.query("ROLLBACK");
+
+        return res.status(400).json({
+          statusCode: 400,
+          message: "Invalid product price"
+        });
+      }
+
+      totalAmount += price * quantity;
+
+      orderItems.push({
+        product_id: item.product_id,
+        pricegrams_id: item.pricegrams_id,
+        quantity,
+        price,
+        newStock: stock - quantity
+      });
+    }
+
+    totalAmount = Number(totalAmount.toFixed(2));
+
+    const payableAmount = Number(
+      (totalAmount + deliveryCharges).toFixed(2)
+    );
+
+    const amountInPaise = Math.round(payableAmount * 100);
+
+    if (amountInPaise < 100) {
+      await client.query("ROLLBACK");
+
+      return res.status(400).json({
+        statusCode: 400,
+        message: "Invalid payment amount"
+      });
+    }
+
+    const now = new Date();
+    const day = String(now.getDate()).padStart(2, "0");
+    const month = String(now.getMonth() + 1).padStart(2, "0");
+    const year = String(now.getFullYear()).slice(-2);
+
+    const datePrefix = `AF_${day}${month}${year}`;
+
+    await client.query(
+      `SELECT pg_advisory_xact_lock(hashtext($1))`,
+      [datePrefix]
+    );
+
+    const countResult = await client.query(
+      `SELECT COUNT(*) AS count
+       FROM public.tbl_order
+       WHERE order_number LIKE $1`,
+      [`${datePrefix}_%`]
+    );
+
+    const count = Number(countResult.rows[0].count) + 1;
+
+    const orderNumber =
+      `${datePrefix}_${String(count).padStart(4, "0")}`;
+
+    const razorpayOrder = await razorpay.orders.create({
+      amount: amountInPaise,
+      currency: "INR",
+      receipt: orderNumber
+    });
+
+    const orderResult = await client.query(
+      `INSERT INTO public.tbl_order (
+        order_number,
+        user_id,
+        first_name,
+        last_name,
+        address,
+        city,
+        state,
+        pincode,
+        phonenumber,
+        delivery_charges,
+        total_amount,
+        order_status,
+        order_date,
+        razorpay_order_id,
+        payment_status
+      )
+      VALUES (
+        $1, $2, $3, $4, $5, $6, $7, $8, $9,
+        $10, $11, 'Pending', NOW(), $12, 'PENDING'
+      )
+      RETURNING *`,
+      [
+        orderNumber,
+        userId,
+        first_name.trim(),
+        last_name?.trim() || null,
+        address.trim(),
+        city.trim(),
+        state.trim(),
+        pincode.trim(),
+        phonenumber.trim(),
+        deliveryCharges,
+        totalAmount,
+        razorpayOrder.id
+      ]
+    );
+
+    const order = orderResult.rows[0];
+
+    for (const item of orderItems) {
+      await client.query(
+        `INSERT INTO public.tbl_order_items
+        (order_id, product_id, pricegrams_id, quantity, price)
+        VALUES ($1, $2, $3, $4, $5)`,
+        [
+          order.order_id,
+          item.product_id,
+          item.pricegrams_id,
+          item.quantity,
+          item.price
+        ]
+      );
+
+      await client.query(
+        `UPDATE public.tbl_grams
+         SET stock = $1
+         WHERE pricegrams_id = $2`,
+        [item.newStock, item.pricegrams_id]
+      );
+    }
+
+    await client.query(
+      `DELETE FROM public.tbl_cart
+       WHERE user_id = $1`,
+      [userId]
+    );
+
+    await client.query("COMMIT");
+
+    return res.status(201).json({
+      statusCode: 201,
+      message: "Order created successfully. Complete the payment to confirm your order.",
+      data: {
+        order,
+        payment: {
+          razorpay_order_id: razorpayOrder.id,
+          razorpay_key_id: process.env.RAZORPAY_KEY_ID,
+          amount: amountInPaise,
+          currency: "INR"
+        }
+      }
+    });
+
+  } catch (error) {
+    if (client) {
+      await client.query("ROLLBACK").catch(() => { });
+    }
+
+    console.error("Error in createOrder:", error);
+
+    return res.status(500).json({
+      statusCode: 500,
+      message: "Unable to create order"
+    });
+
+  } finally {
+    if (client) {
+      client.release();
+    }
+  }
+};
+
+exports.razorpayWebhook = async (req, res) => {
+  try {
+    const signature = req.headers["x-razorpay-signature"];
+
+    if (!signature) {
+      return res.status(400).json({
+        success: false,
+        message: "Webhook signature missing"
+      });
+    }
+
+    const expectedSignature = crypto
+      .createHmac("sha256", process.env.RAZORPAY_WEBHOOK_SECRET)
+      .update(req.body)
+      .digest("hex");
+
+    const receivedBuffer = Buffer.from(signature, "hex");
+    const expectedBuffer = Buffer.from(expectedSignature, "hex");
+
+    if (
+      receivedBuffer.length !== expectedBuffer.length ||
+      !crypto.timingSafeEqual(receivedBuffer, expectedBuffer)
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid webhook signature"
+      });
+    }
+
+    const event = JSON.parse(req.body.toString());
+    const payment = event.payload?.payment?.entity;
+
+    if (!payment) {
+      return res.status(200).json({
+        success: true,
+        message: "Webhook received"
+      });
+    }
+
+    if (event.event === "payment.captured") {
+      await pool.query(
+        `UPDATE tbl_order
+         SET payment_id = $1,
+             payment_status = 'SUCCESS',
+             payment_method = 'RAZORPAY',
+             order_status = 'CONFIRMED'
+         WHERE razorpay_order_id = $2
+           AND payment_status <> 'SUCCESS'`,
+        [payment.id, payment.order_id]
+      );
+    }
+
+    if (event.event === "payment.failed") {
+      await pool.query(
+        `UPDATE tbl_order
+         SET payment_id = $1,
+             payment_status = 'FAILED',
+             payment_method = 'RAZORPAY'
+         WHERE razorpay_order_id = $2
+           AND COALESCE(payment_status, '') <> 'SUCCESS'`,
+        [payment.id, payment.order_id]
+      );
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "Webhook processed successfully"
+    });
+  } catch (error) {
+    console.error("Razorpay Webhook Error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Webhook processing failed"
+    });
+  }
+};
 
 exports.verifyPayment = async (req, res) => {
   const {

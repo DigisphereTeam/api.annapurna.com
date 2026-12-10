@@ -10,8 +10,7 @@ membershipPaymentRoutes.post(
 );
 
 membershipPaymentRoutes.post(
-  "/webhook",
-  express.raw({ type: "application/json" }),
+  "/razorpay-webhook",
   razorpayWebhook
 );
 

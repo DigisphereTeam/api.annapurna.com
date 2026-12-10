@@ -27,10 +27,20 @@ dotEnv.config();
 const app = express();
 
 app.get("/", (_, res) => {
-    sendResponse(res, 200, "Server is up and runnning")
+    sendResponse(res, 200, "Server is up and running")
 })
 
 app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
+
+app.use("/membership-payments/razorpay-webhook",
+    express.raw({ type: "application/json" })
+);
+
+app.use(
+    "/order/razorpay-webhook",
+    express.raw({ type: "application/json" })
+);
+
 app.use(express.json());
 app.use(cors());
 
