@@ -430,133 +430,79 @@ exports.getMyMembershipDetails = async (req, res) => {
   try {
     const user_id = req.user.user_id;
 
-    const membershipsQuery = `
-      SELECT
-        um.id AS membership_id,
-        um.plan_id,
-        mp.plan_name,
-        um.subscription_type,
-        um.amount AS amount_paid,
-        um.start_date,
-        um.expiry_date,
-        um.status,
-        CASE
-          WHEN UPPER(um.subscription_type) = 'YEARLY'
-            THEN mp.yearly_benefits
-          ELSE mp.monthly_benefits
-        END AS benefits,
-        um.created_at
-      FROM tbl_user_memberships um
-      LEFT JOIN tbl_membership_plans mp
-        ON mp.id = um.plan_id
-      WHERE um.user_id = $1
-      ORDER BY
-        CASE
-          WHEN UPPER(um.status) = 'ACTIVE'
-            AND um.expiry_date >= CURRENT_DATE THEN 0
-          ELSE 1
-        END,
-        um.created_at DESC
-    `;
-
-    const paymentsQuery = `
-        SELECT
-          p.payment_id,
-          p.membership_id,
-          p.plan_id,
-          mp.plan_name,
-          p.subscription_type,
-          p.payable_amount,
-          p.currency,
-          p.transaction_id,
-          p.payment_method,
-          p.payment_status,
-          p.paid_at,
-          p.created_at,
-          um.start_date,
-          um.expiry_date,
-          um.status AS membership_status,
-          um.auto_renew
-        FROM tbl_membership_payments p
-        LEFT JOIN tbl_membership_plans mp
-          ON mp.id = p.plan_id
-        LEFT JOIN tbl_user_memberships um
-          ON um.id = p.membership_id
-          AND um.user_id = p.user_id
-        WHERE p.user_id = $1
-        ORDER BY p.created_at DESC
+    const membershipQuery = `
+          SELECT
+              um.id AS membership_id,
+              um.plan_id,
+              mp.plan_name,
+              um.subscription_type,
+              um.amount AS amount_paid,
+              um.start_date,
+              um.expiry_date,
+              um.status,
+              um.auto_renew,
+              CASE
+                  WHEN UPPER(um.subscription_type) = 'YEARLY'
+                      THEN mp.yearly_benefits
+                  WHEN UPPER(um.subscription_type) = 'MONTHLY'
+                      THEN mp.monthly_benefits
+                  WHEN UPPER(um.subscription_type) = 'FREE'
+                      THEN COALESCE(
+                          NULLIF(mp.yearly_benefits, '[]'::jsonb),
+                          NULLIF(mp.monthly_benefits, '[]'::jsonb),
+                          '[]'::jsonb
+                      )
+              END AS benefits
+          FROM public.tbl_user_memberships um
+          LEFT JOIN public.tbl_membership_plans mp
+              ON mp.id = um.plan_id
+          WHERE um.user_id = $1
+              AND UPPER(um.status) = 'ACTIVE'
+              AND (
+                  um.expiry_date IS NULL
+                  OR um.expiry_date >= CURRENT_DATE
+              )
+          ORDER BY um.created_at DESC
+          LIMIT 1
       `;
 
-    const [membershipResult, paymentsResult] = await Promise.all([
-      pool.query(membershipsQuery, [user_id]),
-      pool.query(paymentsQuery, [user_id])
+    const billingQuery = `
+      SELECT
+        p.payment_id,
+        p.membership_id,
+        p.plan_id,
+        mp.plan_name,
+        p.subscription_type,
+        p.payable_amount,
+        p.currency,
+        p.transaction_id,
+        p.payment_method,
+        p.payment_status,
+        p.paid_at,
+        p.created_at
+      FROM public.tbl_membership_payments p
+      LEFT JOIN public.tbl_membership_plans mp
+        ON mp.id = p.plan_id
+      WHERE p.user_id = $1
+          AND UPPER(p.payment_status) = 'SUCCESS'
+      ORDER BY p.created_at DESC
+    `;
+
+    const [membershipResult, billingResult] = await Promise.all([
+      pool.query(membershipQuery, [user_id]),
+      pool.query(billingQuery, [user_id])
     ]);
-
-    const memberships = membershipResult.rows;
-
-    const currentMembership = memberships.find(
-      (membership) =>
-        membership.status?.toUpperCase() === "ACTIVE" &&
-        new Date(membership.expiry_date) >= new Date(new Date().toDateString())
-    ) || null;
-
-    const membershipHistory = memberships
-      .filter(
-        (membership) =>
-          membership.membership_id !== currentMembership?.membership_id
-      )
-      .map((membership) => ({
-        membership_id: membership.membership_id,
-        plan_id: membership.plan_id,
-        plan_name: membership.plan_name,
-        subscription_type: membership.subscription_type,
-        amount_paid: membership.amount_paid,
-        start_date: membership.start_date,
-        expiry_date: membership.expiry_date,
-        status: membership.status
-      }));
-
-    const payments = paymentsResult.rows.map((payment) => ({
-      payment_id: payment.payment_id,
-      membership_id: payment.membership_id,
-      plan_id: payment.plan_id,
-      plan_name: payment.plan_name,
-      subscription_type: payment.subscription_type,
-      amount: payment.payable_amount,
-      currency: payment.currency,
-      payment_method: payment.payment_method,
-      transaction_reference: payment.transaction_id,
-      payment_status: payment.payment_status,
-      membership_start_date: payment.start_date,
-      membership_expiry_date: payment.expiry_date,
-      membership_status: payment.membership_status,
-      auto_renew: payment.auto_renew,
-      paid_at: payment.paid_at,
-      created_at: payment.created_at
-    }));
 
     return res.status(200).json({
       success: true,
       statusCode: 200,
       message: "Membership details fetched successfully",
       data: {
-        current_membership: currentMembership
-          ? {
-            membership_id: currentMembership.membership_id,
-            plan_id: currentMembership.plan_id,
-            plan_name: currentMembership.plan_name,
-            subscription_type: currentMembership.subscription_type,
-            amount_paid: currentMembership.amount_paid,
-            start_date: currentMembership.start_date,
-            expiry_date: currentMembership.expiry_date,
-            status: currentMembership.status,
-            benefits: currentMembership.benefits || []
-          }
-          : null,
-        membership_history: membershipHistory,
-        payment_history: payments
+        current_membership: membershipResult.rows[0] || null,
+        billing_history: billingResult.rows
       }
     });
+
   } catch (error) {
     console.error("Get My Membership Details Error:", error);
 
@@ -567,5 +513,99 @@ exports.getMyMembershipDetails = async (req, res) => {
     });
   }
 };
+
+
+
+exports.activateFreePlan = async (req, res) => {
+  const user_id = req.user.user_id;
+
+  const client = await pool.connect();
+  let transactionStarted = false;
+
+  try {
+    const planResult = await client.query(
+      `SELECT id, plan_name
+             FROM public.tbl_membership_plans
+             WHERE monthly_price = 0
+               AND yearly_price = 0
+               AND status = 'ACTIVE'
+             LIMIT 1`
+    );
+
+    if (planResult.rows.length === 0) {
+      return res.status(404).json({
+        statusCode: 404,
+        message: "Free membership plan not found"
+      });
+    }
+
+    const freePlan = planResult.rows[0];
+
+    await client.query("BEGIN");
+    transactionStarted = true;
+
+    const existingMembership = await client.query(
+      `SELECT id
+             FROM public.tbl_user_memberships
+             WHERE user_id = $1
+               AND status = 'ACTIVE'
+             LIMIT 1
+             FOR UPDATE`,
+      [user_id]
+    );
+
+    if (existingMembership.rows.length > 0) {
+      await client.query("ROLLBACK");
+      transactionStarted = false;
+
+      return res.status(400).json({
+        statusCode: 400,
+        message: "You already have an active membership"
+      });
+    }
+
+    const membershipResult = await client.query(
+      `INSERT INTO public.tbl_user_memberships
+            (
+                user_id,
+                plan_id,
+                subscription_type,
+                amount,
+                start_date,
+                expiry_date,
+                status,
+                auto_renew
+            )
+            VALUES ($1, $2, 'FREE', 0, CURRENT_TIMESTAMP, NULL, 'ACTIVE', false)
+            RETURNING *`,
+      [user_id, freePlan.id]
+    );
+
+    await client.query("COMMIT");
+    transactionStarted = false;
+
+    return res.status(201).json({
+      statusCode: 201,
+      message: "Free membership activated successfully",
+      membership: membershipResult.rows[0]
+    });
+
+  } catch (error) {
+    if (transactionStarted) {
+      await client.query("ROLLBACK");
+    }
+
+    console.error("Free Membership Activation Error:", error);
+
+    return res.status(500).json({
+      statusCode: 500,
+      message: error.message || "Internal server error"
+    });
+
+  } finally {
+    client.release();
+  }
+};
+
 
 

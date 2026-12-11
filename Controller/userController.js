@@ -54,7 +54,7 @@ exports.userRegister = async (req, res) => {
             [
                 first_name,
                 last_name,
-                email,
+                email.trim().toLowerCase(),
                 phone_number,
                 hashedPassword,
                 hashedPassword,

@@ -1,5 +1,5 @@
 const express = require("express");
-const { getAllUserMemberships, getMemberMembershipDetails, getMyMembershipDetails } = require("../Controller/UserMembershipsController");
+const { getAllUserMemberships, getMemberMembershipDetails, getMyMembershipDetails, activateFreePlan } = require("../Controller/UserMembershipsController");
 const authenticateUser = require("../middleware/authMiddleware");
 const { getUserBillingHistory } = require("../Controller/membershipPlanController");
 
@@ -19,5 +19,11 @@ userMembershipRoutes.get(
 );
 
 userMembershipRoutes.get("/my-membership", authenticateUser, getMyMembershipDetails);
+
+userMembershipRoutes.post(
+  "/activate-free-plan",
+  authenticateUser,
+  activateFreePlan
+);
 
 module.exports = userMembershipRoutes;
