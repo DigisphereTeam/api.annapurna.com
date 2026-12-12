@@ -514,6 +514,61 @@ exports.getMyMembershipDetails = async (req, res) => {
   }
 };
 
+exports.getCurrentMembershipPlan = async (req, res) => {
+  try {
+    const user_id = req.user.user_id;
+
+    const query = `
+      SELECT
+        um.id AS membership_id,
+        um.plan_id,
+        mp.plan_name,
+        um.subscription_type,
+        um.amount AS amount_paid,
+        um.start_date,
+        um.expiry_date,
+        um.status
+      FROM public.tbl_user_memberships um
+      LEFT JOIN public.tbl_membership_plans mp
+        ON mp.id = um.plan_id
+      WHERE um.user_id = $1
+        AND UPPER(um.status) = 'ACTIVE'
+        AND (
+          um.expiry_date IS NULL
+          OR um.expiry_date >= CURRENT_DATE
+        )
+      ORDER BY um.created_at DESC
+      LIMIT 1
+    `;
+
+    const result = await pool.query(query, [user_id]);
+
+    if (result.rows.length === 0) {
+      return res.status(200).json({
+        success: true,
+        statusCode: 200,
+        message: "No active membership found",
+        data: null
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      statusCode: 200,
+      message: "Current membership plan fetched successfully",
+      data: result.rows[0]
+    });
+
+  } catch (error) {
+    console.error("Get Current Membership Plan Error:", error);
+
+    return res.status(500).json({
+      success: false,
+      statusCode: 500,
+      message: "Internal server error"
+    });
+  }
+};
 
 
 exports.activateFreePlan = async (req, res) => {

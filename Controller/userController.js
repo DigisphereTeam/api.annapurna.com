@@ -372,7 +372,7 @@ exports.updateUser = async (req, res) => {
         }
         res.status(200).json({
             statusCode: 200,
-            message: 'User Updated Sucesfully',
+            message: 'User Updated Successfully',
             user: result.rows[0],
 
         })
