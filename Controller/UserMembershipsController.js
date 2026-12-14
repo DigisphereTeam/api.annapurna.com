@@ -218,17 +218,15 @@ exports.getMembershipDashboard = async (req, res) => {
   }
 };
 
-
-
 exports.getMembershipMembersByPlan = async (req, res) => {
   try {
-    const subscriptionType = req.query.subscription_type || "MONTHLY";
+    const subscriptionType = req.query.subscription_type || "ALL";
 
-    if (!["MONTHLY", "YEARLY"].includes(subscriptionType)) {
+    if (!["MONTHLY", "YEARLY", "ALL"].includes(subscriptionType)) {
       return res.status(400).json({
         success: false,
         statusCode: 400,
-        message: "Valid subscription type is required (MONTHLY or YEARLY)"
+        message: "Valid subscription type is required (MONTHLY, YEARLY or ALL)"
       });
     }
 
@@ -242,7 +240,7 @@ exports.getMembershipMembersByPlan = async (req, res) => {
         ON um.plan_id = mp.id
         AND um.status = 'ACTIVE'
         AND um.expiry_date > CURRENT_TIMESTAMP
-        AND um.subscription_type = $1
+        AND ($1 = 'ALL' OR um.subscription_type = $1)
       WHERE mp.status = 'ACTIVE'
       GROUP BY mp.id, mp.plan_name
       ORDER BY COUNT(um.id) DESC
